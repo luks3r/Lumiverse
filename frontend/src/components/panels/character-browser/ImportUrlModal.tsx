@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { Spinner } from '@/components/shared/Spinner'
 import { CloseButton } from '@/components/shared/CloseButton'
 import { useStore } from '@/store'
+import ChubApiKeyField from './ChubApiKeyField'
 import styles from './ImportUrlModal.module.css'
 
 interface ImportUrlModalProps {
@@ -76,6 +77,7 @@ export default function ImportUrlModal({
               <span className={styles.optionHint}>{t('characterBrowser.importExpressionsHint')}</span>
             </span>
           </label>
+          <ChubApiKeyField disabled={loading} />
           {error && <div className={styles.error}>{error}</div>}
           <div className={styles.actions}>
             <button type="button" className={styles.cancelBtn} onClick={onClose} disabled={loading}>

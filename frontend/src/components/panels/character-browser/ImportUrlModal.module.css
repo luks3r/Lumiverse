@@ -125,6 +125,34 @@
   cursor: not-allowed;
 }
 
+.chubKey {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.chubKeyRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chubKeyInput {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  background: var(--lumiverse-fill-subtle);
+  border: 1px solid var(--lumiverse-border);
+  border-radius: 8px;
+  outline: none;
+  color: var(--lumiverse-text);
+  font-size: calc(13px * var(--lumiverse-font-scale, 1));
+}
+
 @media (max-width: 600px) {
   .overlay {
     padding: 0;

@@ -266,6 +266,21 @@ export function markChubExpressionsChecked(userId: string, characterId: string):
   }
 }
 
+/**
+ * Offer every checked Chub card for a backfill again.
+ *
+ * A check made without an API key cannot see private cards, which answer as
+ * missing. Once a key is saved those earlier results are stale, so the stamps
+ * are dropped and the next backfill pass looks again.
+ */
+export function clearChubExpressionChecks(userId: string): void {
+  getDb().query(`UPDATE characters
+    SET extensions = json_remove(extensions, '$._lumiverse_chub_expressions_checked')
+    WHERE user_id = ? AND deleting = 0
+      AND json_extract(extensions, '$._lumiverse_chub_expressions_checked') IS NOT NULL`)
+    .run(userId);
+}
+
 export function getChubExpressionImportQueueStatus(): { active: number; queued: number } {
   return importQueue.status();
 }

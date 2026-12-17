@@ -1,19 +1,78 @@
 import { safeFetch } from "../utils/safe-fetch";
+import { getSecret } from "./secrets.service";
 
 const CHUB_API_BASES = ["https://gateway.chub.ai/api", "https://api.chub.ai/api"];
 
-export async function fetchChubJson(path: string): Promise<Record<string, any>> {
+/** Per-user secret holding the Chub API key used to reach private cards. */
+export const CHUB_API_KEY_SECRET = "chub_api_key";
+
+export class ChubApiError extends Error {
+  constructor(readonly status: number) {
+    super(`Chub API returned ${status || "no response"}`);
+    this.name = "ChubApiError";
+  }
+}
+
+/**
+ * Query the Chub API, authenticated when an API key is given.
+ *
+ * The key is only ever sent to the Chub API bases above. Image URLs found in
+ * the responses point at public CDNs and are fetched without it.
+ */
+export async function fetchChubJson(path: string, apiKey?: string | null): Promise<Record<string, any>> {
+  const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "Lumiverse" };
+  if (apiKey) headers["CH-API-KEY"] = apiKey;
   let lastStatus = 0;
   for (const base of CHUB_API_BASES) {
     const res = await safeFetch(`${base}/${path}`, {
       timeoutMs: 15_000,
       maxBytes: 100 * 1024 * 1024,
-      headers: { Accept: "application/json", "User-Agent": "Lumiverse" },
+      headers,
     });
     if (res.ok) return await res.json() as Record<string, any>;
     lastStatus = res.status;
   }
-  throw new Error(`Chub API returned ${lastStatus || "no response"}`);
+  throw new ChubApiError(lastStatus);
+}
+
+/** The user's stored Chub API key, or null when none is usable. */
+export async function getChubApiKey(userId: string): Promise<string | null> {
+  try {
+    return await getSecret(userId, CHUB_API_KEY_SECRET);
+  } catch {
+    // An unreadable key must not break public imports; fall back to anonymous.
+    return null;
+  }
+}
+
+export interface ChubAccount {
+  username: string;
+}
+
+/**
+ * Resolve the account an API key belongs to.
+ *
+ * Chub answers `account` for anonymous callers too, with a negative id, so a
+ * positive id is what proves the key was accepted.
+ */
+export async function fetchChubAccount(apiKey: string): Promise<ChubAccount | null> {
+  const data = await fetchChubJson("account", apiKey);
+  const id = Number(data?.id);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  const username = typeof data.user_name === "string" ? data.user_name
+    : typeof data.name === "string" ? data.name
+      : "";
+  return { username };
+}
+
+export async function fetchChubGalleryUrls(projectId: unknown, apiKey?: string | null): Promise<string[]> {
+  if (!projectId) return [];
+  try {
+    const data = await fetchChubJson(`gallery/project/${projectId}`, apiKey);
+    return extractChubGalleryUrls(data);
+  } catch {
+    return [];
+  }
 }
 
 export function extractChubGalleryUrls(data: unknown): string[] {
@@ -41,16 +100,6 @@ export function extractChubGalleryUrls(data: unknown): string[] {
   }
 
   return urls;
-}
-
-export async function fetchChubGalleryUrls(projectId: unknown): Promise<string[]> {
-  if (!projectId) return [];
-  try {
-    const data = await fetchChubJson(`gallery/project/${projectId}`);
-    return extractChubGalleryUrls(data);
-  } catch {
-    return [];
-  }
 }
 
 export interface ChubExpressionAsset {

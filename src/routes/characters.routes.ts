@@ -11,15 +11,24 @@ import * as wbSvc from "../services/world-books.service";
 import * as regexSvc from "../services/regex-scripts.service";
 import * as gallerySvc from "../services/character-gallery.service";
 import {
+  CHUB_API_KEY_SECRET,
+  ChubApiError,
   extractChubExpressionAssets,
+  fetchChubAccount,
   fetchChubGalleryUrls,
   fetchChubJson,
+  getChubApiKey,
   readChubFullPath,
   type ChubExpressionAsset,
 } from "../services/chub-api.service";
 import * as exprSvc from "../services/expressions.service";
-import { markChubExpressionsChecked, queueChubExpressionImport } from "../services/chub-expression-import.service";
+import {
+  clearChubExpressionChecks,
+  markChubExpressionsChecked,
+  queueChubExpressionImport,
+} from "../services/chub-expression-import.service";
 import * as settingsSvc from "../services/settings.service";
+import { deleteSecret, putSecret } from "../services/secrets.service";
 import { fetchBotBooruGalleryUrls } from "../services/botbooru-api.service";
 import { parsePagination } from "../services/pagination";
 import { safeFetch, SSRFError, validateHost } from "../utils/safe-fetch";
@@ -197,17 +206,21 @@ function parseJannyUrl(url: string): string | null {
 
 // ─── Chub.ai character fetcher ────────────────────────────────────────────
 
-async function fetchChubLorebookDefinition(idOrPath: string | number): Promise<Record<string, any> | null> {
+async function fetchChubLorebookDefinition(idOrPath: string | number, apiKey: string | null): Promise<Record<string, any> | null> {
   try {
     const raw = String(idOrPath).replace(/^lorebooks\//, "");
-    const data = await fetchChubJson(`lorebooks/${raw}?full=true`);
+    const data = await fetchChubJson(`lorebooks/${raw}?full=true`, apiKey);
     return data?.node?.definition ?? null;
   } catch {
     return null;
   }
 }
 
-async function buildChubCharacterBook(def: Record<string, any>, data: Record<string, any>): Promise<Record<string, any> | undefined> {
+async function buildChubCharacterBook(
+  def: Record<string, any>,
+  data: Record<string, any>,
+  apiKey: string | null,
+): Promise<Record<string, any> | undefined> {
   const embeddedBook = def.embedded_lorebook ?? def.character_book;
   const embeddedEntries = Array.isArray(embeddedBook?.entries) ? embeddedBook.entries : [];
   const relatedLorebooks = Array.isArray(data.node?.related_lorebooks) ? data.node.related_lorebooks : [];
@@ -217,7 +230,7 @@ async function buildChubCharacterBook(def: Record<string, any>, data: Record<str
   const linkedBooks = await Promise.all(
     relatedLorebooks.map(async (id: number) => {
       const relatedNode = data.nodes?.[String(id)];
-      const definition = await fetchChubLorebookDefinition(relatedNode?.fullPath || id);
+      const definition = await fetchChubLorebookDefinition(relatedNode?.fullPath || id, apiKey);
       const entries = definition?.embedded_lorebook?.entries ?? definition?.character_book?.entries;
       if (!Array.isArray(entries) || entries.length === 0) return null;
       return {
@@ -300,7 +313,8 @@ async function importChubExpressions(
 }
 
 async function fetchChubCharacter(chubPath: string, userId: string, libraryScope: CharacterLibraryScope) {
-  const data = await fetchChubJson(`characters/${chubPath}?full=true`);
+  const apiKey = await getChubApiKey(userId);
+  const data = await fetchChubJson(`characters/${chubPath}?full=true`, apiKey);
   const node = data?.node;
   if (!node) throw new Error("Invalid Chub API response: missing node");
 
@@ -337,7 +351,7 @@ async function fetchChubCharacter(chubPath: string, userId: string, libraryScope
     },
   };
 
-  const characterBook = await buildChubCharacterBook(def, data);
+  const characterBook = await buildChubCharacterBook(def, data, apiKey);
   if (characterBook) {
     card.data.character_book = characterBook;
   }
@@ -385,7 +399,7 @@ async function fetchChubCharacter(chubPath: string, userId: string, libraryScope
 
   autoImportEmbeddedWorldbook(userId, character.id);
 
-  const galleryUrls = await fetchChubGalleryUrls(node.id);
+  const galleryUrls = await fetchChubGalleryUrls(node.id, apiKey);
   if (galleryUrls.length > 0) {
     await importGalleryFromUrls(userId, character.id, galleryUrls);
   }
@@ -774,8 +788,8 @@ function existingExpressionLabels(userId: string, characterId: string): Set<stri
   return new Set(Object.keys(config?.mappings ?? {}));
 }
 
-async function chubExpressionAssetsFor(slug: string): Promise<ChubExpressionAsset[]> {
-  const data = await fetchChubJson(`characters/${slug}?full=true`);
+async function chubExpressionAssetsFor(slug: string, apiKey: string | null): Promise<ChubExpressionAsset[]> {
+  const data = await fetchChubJson(`characters/${slug}?full=true`, apiKey);
   const node = data?.node;
   if (!node) throw new Error("Invalid Chub API response: missing node");
   return extractChubExpressionAssets(node);
@@ -818,12 +832,14 @@ app.post("/:id/chub-expressions", async (c) => {
   try {
     let available: ChubExpressionAsset[];
     try {
-      available = await chubExpressionAssetsFor(slug);
+      available = await chubExpressionAssetsFor(slug, await getChubApiKey(userId));
     } catch (err: any) {
       // A card whose source has been removed or renamed is a normal outcome,
       // not a failure to report as an error. Treat it as "nothing to fetch" so
       // the caller can say so plainly, and stamp it so it stops being offered.
-      if (typeof err?.message === "string" && err.message.includes("404")) {
+      // Without an API key a private card answers the same way; saving a key
+      // clears these stamps so such cards are offered again.
+      if (err instanceof ChubApiError && err.status === 404) {
         markChubExpressionsChecked(userId, characterId);
         return c.json({ imported: 0, skipped: 0, available: 0, sourceMissing: true });
       }
@@ -855,6 +871,49 @@ app.post("/:id/chub-expressions", async (c) => {
     if (err instanceof SSRFError) return c.json({ error: err.message }, 400);
     return c.json({ error: err.message || "Failed to fetch expressions from Chub" }, 502);
   }
+});
+
+// ─── Chub account ─────────────────────────────────────────────────────────
+// An API key lets imports and backfills reach the user's private cards. The
+// key is checked against Chub before it is stored, and is never returned.
+
+app.get("/chub-account", async (c) => {
+  const userId = c.get("userId");
+  const apiKey = await getChubApiKey(userId);
+  if (!apiKey) return c.json({ connected: false });
+  try {
+    const account = await fetchChubAccount(apiKey);
+    return account
+      ? c.json({ connected: true, username: account.username })
+      : c.json({ connected: false, invalid: true });
+  } catch (err: any) {
+    return c.json({ error: err.message || "Failed to reach Chub" }, 502);
+  }
+});
+
+app.put("/chub-account", async (c) => {
+  const userId = c.get("userId");
+  const body = await c.req.json().catch(() => null);
+  const apiKey = typeof body?.apiKey === "string" ? body.apiKey.trim() : "";
+  if (!apiKey) return c.json({ error: "apiKey is required" }, 400);
+
+  let account;
+  try {
+    account = await fetchChubAccount(apiKey);
+  } catch (err: any) {
+    return c.json({ error: err.message || "Failed to reach Chub" }, 502);
+  }
+  if (!account) return c.json({ error: "Chub did not accept this API key" }, 400);
+
+  await putSecret(userId, CHUB_API_KEY_SECRET, apiKey);
+  clearChubExpressionChecks(userId);
+  return c.json({ connected: true, username: account.username });
+});
+
+app.delete("/chub-account", (c) => {
+  const userId = c.get("userId");
+  deleteSecret(userId, CHUB_API_KEY_SECRET);
+  return c.json({ connected: false });
 });
 
 app.get("/:id", async (c) => {

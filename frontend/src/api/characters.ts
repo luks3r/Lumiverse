@@ -27,6 +27,13 @@ import type {
   CharacterFolderMutationResponse,
 } from '@/types/api'
 
+export interface ChubAccountStatus {
+  connected: boolean
+  username?: string
+  /** A key is stored but Chub no longer accepts it. */
+  invalid?: boolean
+}
+
 export interface SummaryParams {
   limit?: number
   offset?: number
@@ -193,6 +200,20 @@ export const charactersApi = {
       undefined,
       { timeout: EXPRESSION_FETCH_TIMEOUT_MS },
     )
+  },
+
+  /** Whether a Chub API key is stored, and the account it belongs to. */
+  getChubAccount() {
+    return get<ChubAccountStatus>('/characters/chub-account')
+  },
+
+  /** Check a Chub API key against Chub and store it if accepted. */
+  saveChubApiKey(apiKey: string) {
+    return put<ChubAccountStatus>('/characters/chub-account', { apiKey })
+  },
+
+  removeChubApiKey() {
+    return del<ChubAccountStatus>('/characters/chub-account')
   },
 
   /** Characters that trace back to Chub and have no expressions yet. */

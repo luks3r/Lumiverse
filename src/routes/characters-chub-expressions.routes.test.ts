@@ -4,6 +4,7 @@ import { closeDatabase, getDb, initDatabase } from "../db/connection";
 import * as chub from "../services/chub-api.service";
 import { markChubExpressionsChecked } from "../services/chub-expression-import.service";
 import * as images from "../services/images.service";
+import * as secrets from "../services/secrets.service";
 import { getCharacter, listCharacterSummaries, updateCharacter } from "../services/characters.service";
 import { putExpressionConfig } from "../services/expressions.service";
 import * as safeFetch from "../utils/safe-fetch";
@@ -42,6 +43,7 @@ beforeEach(async () => {
   // Fail closed if a test forgets to replace external I/O.
   spyOn(chub, "fetchChubJson").mockRejectedValue(new Error("Unexpected Chub request"));
   spyOn(safeFetch, "safeFetch").mockRejectedValue(new Error("Unexpected image request"));
+  spyOn(chub, "getChubApiKey").mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -94,7 +96,7 @@ describe("Chub expression backfill metadata", () => {
       getDb().query("UPDATE characters SET extensions = json_set(extensions, '$.expressions', json(?)) WHERE id = ?")
         .run(JSON.stringify({ enabled: true, defaultExpression: "label-0", mappings: { "label-0": "manual-image" } }), CHARACTER_ID);
     } else if (outcome === "404 source") {
-      spyOn(chub, "fetchChubJson").mockRejectedValue(new Error("Chub API returned 404"));
+      spyOn(chub, "fetchChubJson").mockRejectedValue(new chub.ChubApiError(404));
     } else {
       spyOn(chub, "fetchChubJson").mockResolvedValue({ node: { definition: { extensions: {} } } });
     }
@@ -217,5 +219,85 @@ describe("Chub expression backfill metadata", () => {
     expect((await backfill()).status).toBe(404);
     markChubExpressionsChecked(USER_ID, CHARACTER_ID);
     expect(getCharacter("other-user", CHARACTER_ID)).toEqual(before);
+  });
+});
+
+describe("Chub API key", () => {
+  function chubAccount(init?: RequestInit) {
+    return app.request("http://localhost/chub-account", init);
+  }
+
+  function saveKey(apiKey: unknown) {
+    return chubAccount({
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apiKey }),
+    });
+  }
+
+  test("backfill requests the source with the stored key", async () => {
+    spyOn(chub, "getChubApiKey").mockResolvedValue("stored-key");
+    const fetchJson = spyOn(chub, "fetchChubJson").mockResolvedValue({ node: { definition: { extensions: {} } } });
+
+    expect((await backfill()).status).toBe(200);
+    expect(fetchJson).toHaveBeenCalledWith("characters/author/archived-card?full=true", "stored-key");
+  });
+
+  test("reports no connection without a stored key and never calls Chub", async () => {
+    const response = await chubAccount();
+
+    expect(await response.json()).toEqual({ connected: false });
+    expect(chub.fetchChubJson).not.toHaveBeenCalled();
+  });
+
+  test("reports a stored key Chub no longer accepts", async () => {
+    spyOn(chub, "getChubApiKey").mockResolvedValue("revoked-key");
+    spyOn(chub, "fetchChubAccount").mockResolvedValue(null);
+
+    expect(await (await chubAccount()).json()).toEqual({ connected: false, invalid: true });
+  });
+
+  test("rejects a key Chub does not accept without storing it", async () => {
+    spyOn(chub, "fetchChubAccount").mockResolvedValue(null);
+    const put = spyOn(secrets, "putSecret").mockResolvedValue();
+
+    const response = await saveKey("bad-key");
+
+    expect(response.status).toBe(400);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  test("requires a key", async () => {
+    const put = spyOn(secrets, "putSecret").mockResolvedValue();
+
+    expect((await saveKey("  ")).status).toBe(400);
+    expect((await saveKey(42)).status).toBe(400);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  test("stores an accepted key and offers checked cards again", async () => {
+    markChubExpressionsChecked(USER_ID, CHARACTER_ID);
+    expect(await (await app.request("http://localhost/chub-expression-candidates")).json())
+      .toEqual({ candidates: [], count: 0 });
+    const account = spyOn(chub, "fetchChubAccount").mockResolvedValue({ username: "author" });
+    const put = spyOn(secrets, "putSecret").mockResolvedValue();
+
+    const response = await saveKey("  good-key  ");
+
+    expect(await response.json()).toEqual({ connected: true, username: "author" });
+    expect(account).toHaveBeenCalledWith("good-key");
+    expect(put).toHaveBeenCalledWith(USER_ID, chub.CHUB_API_KEY_SECRET, "good-key");
+    expect(getCharacter(USER_ID, CHARACTER_ID)?.extensions._lumiverse_chub_expressions_checked).toBeUndefined();
+    expect(await (await app.request("http://localhost/chub-expression-candidates")).json())
+      .toEqual({ candidates: [{ id: CHARACTER_ID, name: "Z archived card" }], count: 1 });
+  });
+
+  test("removes the stored key", async () => {
+    const remove = spyOn(secrets, "deleteSecret").mockReturnValue(true);
+
+    const response = await chubAccount({ method: "DELETE" });
+
+    expect(await response.json()).toEqual({ connected: false });
+    expect(remove).toHaveBeenCalledWith(USER_ID, chub.CHUB_API_KEY_SECRET);
   });
 });
